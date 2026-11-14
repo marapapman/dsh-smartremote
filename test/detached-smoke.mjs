@@ -61,6 +61,23 @@ check(
 const portArgs = buildSshArgs(baseHost, 40125)
 check('defaults remotePort from host', portArgs.join(' ').includes('127.0.0.1:40125:127.0.0.1:39080'))
 
+// 第二条转发（Document Server）：可选，存在时只加一条 -L，且仍在 -N 之前。
+const docArgs = buildSshArgs(baseHost, 40126, 39080, 8080)
+check(
+  'adds the Document Server forward when a local port is given',
+  docArgs.join(' ').includes('127.0.0.1:8080:127.0.0.1:80'),
+  docArgs.join(' '),
+)
+check(
+  'both forwards stay before -N',
+  docArgs.indexOf('-N') > docArgs.lastIndexOf('-L'),
+)
+const noDocArgs = buildSshArgs(baseHost, 40127, 39080)
+check(
+  'omits the Document Server forward when no local port is given',
+  !noDocArgs.join(' ').includes(':127.0.0.1:80 ') && noDocArgs.filter((arg) => arg === '-L').length === 1,
+)
+
 console.log('buildRemoteDetachedLaunchScript')
 const script = buildRemoteDetachedLaunchScript(39123, "dsh --profile web --port 39123 --no-open 'quoted'")
 check('script uses $HOME log path (no literal tilde)', script.includes('LOG="$HOME/.dsh/remote-desktop-web.log"'))

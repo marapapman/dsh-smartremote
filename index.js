@@ -62,6 +62,10 @@ const SSH_CONNECT_OPTIONS = [
   '-o', 'TCPKeepAlive=yes',
 ]
 
+/** Document Server 端口转发：远端 127.0.0.1:80，本机优先用 8080。 */
+const DOC_SERVER_REMOTE_PORT = 80
+const DOC_SERVER_LOCAL_PORTS = [8080, 39090]
+
 /** SSH 测试用的精简参数（SPEC 固定值）。 */
 const SSH_TEST_OPTIONS = [
   '-o', 'BatchMode=yes',
@@ -533,6 +537,29 @@ function resolveSsh() {
   return sshPending
 }
 
+/** 探测某个本机端口是否可绑定（用于可选的额外转发）。 */
+function isLocalPortFree(port) {
+  return new Promise((resolvePromise) => {
+    const server = createNetServer()
+    server.unref()
+    server.once('error', () => resolvePromise(false))
+    server.listen(port, '127.0.0.1', () => {
+      server.close(() => resolvePromise(true))
+    })
+  })
+}
+
+/**
+ * 选一个本机端口用于 Document Server 转发。固定候选是为了让对端插件能用固定地址，
+ * 全部被占时返回 undefined，主隧道照常建立。
+ */
+async function pickDocServerPort() {
+  for (const candidate of DOC_SERVER_LOCAL_PORTS) {
+    if (await isLocalPortFree(candidate)) return candidate
+  }
+  return undefined
+}
+
 /** 在 127.0.0.1 上监听 0 号端口拿到空闲端口后立刻关闭（SPEC 步骤 1）。 */
 function allocateLocalPort() {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -588,10 +615,15 @@ const AUTO_RECONNECT_DELAYS_MS = [1500, 3000, 5000, 8000, 13000, 21000]
  * 建立转发连接的 argv：远端 dsh 由准备步骤常驻启动/复用，这里只建隧道（-N），
  * 不执行远端命令，因此本地 ssh 断开不会结束远端 dsh。
  */
-function buildSshArgs(host, localPort, remotePort = host.remotePort) {
+function buildSshArgs(host, localPort, remotePort = host.remotePort, docServerPort) {
   const args = [...SSH_CONNECT_OPTIONS, '-p', String(host.port)]
   if (host.identityFile) args.push('-i', expandHomePath(host.identityFile))
   args.push('-L', `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`)
+  // 可选第二条：远端 Document Server 的 127.0.0.1:80，给需要它的界面插件用。
+  // 端口在建立连接前已探测空闲，避免 ExitOnForwardFailure 把主隧道一起拖垮。
+  if (typeof docServerPort === 'number' && docServerPort > 0) {
+    args.push('-L', `127.0.0.1:${docServerPort}:127.0.0.1:${DOC_SERVER_REMOTE_PORT}`)
+  }
   args.push('-N', sshTarget(host))
   return args
 }
@@ -1408,8 +1440,18 @@ async function beginSshConnection(conn, options = {}) {
     if (conn.status !== 'connecting') return
     conn.localPort = localPort
 
-    const args = buildSshArgs(conn.host, localPort, conn.remotePort)
+    // Document Server 转发：同一个连接沿用同一端口，重连不换地址。
+    if (typeof conn.docServerPort !== 'number') {
+      conn.docServerPort = (await pickDocServerPort()) ?? undefined
+    }
+    if (superseded()) return
+    const args = buildSshArgs(conn.host, localPort, conn.remotePort, conn.docServerPort)
     appendLogLine(conn, `$ ${formatCommand(ssh.path, args)}`)
+    if (conn.docServerPort !== undefined) {
+      appendLogLine(conn, `[tunnel] Document Server 转发：127.0.0.1:${conn.docServerPort} → 127.0.0.1:${DOC_SERVER_REMOTE_PORT}`)
+    } else {
+      appendLogLine(conn, '[tunnel] 8080 与 39090 均被占用，跳过 Document Server 转发')
+    }
     const child = spawn(ssh.path, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
